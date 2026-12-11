@@ -24,7 +24,7 @@ O padrão do Bundle é um catálogo próprio chamado `clima_urbano`. Ele deve se
 - `<catalog>.gold.monthly_city_summary`: resumo mensal por cidade.
 - `<catalog>.gold.extreme_days_by_region`: contagem de cidade-dias quentes e proporção por região e mês. As regiões representam somente as cidades desta amostra, não todas as cidades/regiões brasileiras.
 
-A Silver contabiliza linhas expandidas, fora do escopo, no escopo, repetidas antes da deduplicação, avaliadas, válidas e em quarentena; também mostra violações por regra e persiste cada execução em `silver_quality_audit`. As regras obrigam cidade/data, temperaturas não nulas e entre -90 °C e 70 °C, temperatura mínima menor ou igual à máxima e precipitação não negativa. Os limites térmicos são limites de plausibilidade amplos para identificar problemas de unidade/dado, não limites climatológicos locais; o perfil das observações reais deve ser apresentado antes de estreitá-los. Precipitação nula é permitida, preservada como `NULL` e não convertida para zero; agregações SQL ignoram valores nulos. A quarentena guarda o motivo por regra e bloqueia a publicação da Silver enquanto houver linha inválida.
+A Silver contabiliza linhas expandidas, datas nulas, datas válidas fora do escopo, linhas do ano selecionado, repetições antes da deduplicação, avaliadas, válidas e em quarentena; também mostra violações por regra (incluindo datas nulas) e persiste cada execução em `silver_quality_audit`. Datas nulas ficam fora do filtro de ano e entram na qualidade/quarentena; datas válidas de outro ano são contadas como fora do escopo; somente datas válidas do ano selecionado seguem para o `MERGE`. As regras obrigam cidade/data, temperaturas não nulas e entre -90 °C e 70 °C, temperatura mínima menor ou igual à máxima e precipitação não negativa. Os limites térmicos são limites de plausibilidade amplos para identificar problemas de unidade/dado, não limites climatológicos locais; o perfil das observações reais deve ser apresentado antes de estreitá-los. Precipitação nula é permitida, preservada como `NULL` e não convertida para zero; agregações SQL ignoram valores nulos. A quarentena guarda o motivo por regra e bloqueia a publicação da Silver enquanto houver linha inválida.
 
 ## Versão, MERGE e replay
 
@@ -60,12 +60,14 @@ A validação estática local pode ser executada com `python -m pip install -r r
 
 ## Evidências de execução a registrar no workspace
 
-A conta Databricks da autora não foi acessada a partir deste repositório. Após executar o Bundle, documente no README (ou em `evidence/` sem expor segredos):
+A tentativa de validar esta versão foi bloqueada porque a CLI Databricks não tem credenciais padrão configuradas; `databricks bundle validate --target dev` terminou com erro de autenticação. O conector MCP também não completou a autenticação do workspace. Assim, nenhuma implantação/execução real foi realizada nesta sessão e nenhum ID, print, placar observado, métrica de replay ou resultado Gold é afirmado como comprovado. O arquivo `validation.sql` contém as consultas para colher os resultados reais depois da autenticação.
+
+Após concluir o login OAuth da CLI (`databricks auth login --host https://<seu-workspace>`) ou a autorização válida do conector MCP, validar o Bundle, implantar e executar o Job, documente no README (ou em `evidence/` sem expor segredos):
 
 - ID do Job e IDs dos runs completo e replay;
 - captura do grafo `bronze_ingest → silver_transform → gold_aggregations` com as três tarefas verdes;
 - totais por cidade da extração (datas esperadas, datas recebidas, vetores, arquivos e cidade-dias gravados);
-- contagens de Bronze, Silver (expandidas, fora de escopo, repetidas, quarentena e válidas) e regras de qualidade;
+- contagens de Bronze, Silver (expandidas, datas nulas, fora de escopo, repetidas, quarentena e válidas) e regras de qualidade;
 - métricas do MERGE do replay provando zero inserções/atualizações/exclusões;
 - resultados das reconciliações Silver–Gold e confirmação de vínculo do Git Folder ao repositório.
 
