@@ -6,8 +6,8 @@ include:
 
 variables:
   catalog:
-    description: Catálogo Unity Catalog já existente no workspace
-    default: main
+    description: Catálogo próprio já provisionado no Unity Catalog
+    default: clima_urbano
   year:
     description: Ano consultado na API
     default: "2025"

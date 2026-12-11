@@ -22,8 +22,6 @@ resources:
               year: "{{job.parameters.year}}"
               start_date: "{{job.parameters.start_date}}"
               end_date: "{{job.parameters.end_date}}"
-          # Sem clusters definidos: Databricks executa Notebook Task em serverless
-          # quando a edição e o workspace oferecem esse recurso.
 
         - task_key: silver_transform
           depends_on:
