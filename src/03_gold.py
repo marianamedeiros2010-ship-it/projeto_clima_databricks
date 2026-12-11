@@ -3,16 +3,17 @@
 
 # Widgets
 
-dbutils.widgets.text("catalog", "main", "Catálogo Unity Catalog")
-# Mantido só por compatibilidade com o Job; a Gold cobre todos os anos da Silver.
-dbutils.widgets.text("year", "2025", "Ano do conjunto (não usado)")
+dbutils.widgets.text("catalog", "clima_urbano", "Catálogo Unity Catalog")
+# A fatia anual é aplicada também nas duas tabelas Gold.
+dbutils.widgets.text("year", "2025", "Fatia/ano do conjunto (AAAA)")
 catalog = dbutils.widgets.get("catalog").strip()
-silver_table = f"{catalog}.weather_silver.weather_daily"
+year = int(dbutils.widgets.get("year"))
+silver_table = f"{catalog}.silver.weather_daily"
 
 # COMMAND ----------
 
 spark.sql(f"""
-CREATE OR REPLACE TABLE {catalog}.weather_gold.monthly_city_summary
+CREATE OR REPLACE TABLE {catalog}.gold.monthly_city_summary
 COMMENT 'Resumo mensal de temperatura e precipitação por cidade.'
 AS
 SELECT
@@ -27,14 +28,15 @@ SELECT
   ROUND(SUM(precipitation_mm), 2) AS precipitation_total_mm,
   SUM(CASE WHEN temp_max_c >= 35 THEN 1 ELSE 0 END) AS days_max_at_least_35c
 FROM {silver_table}
+WHERE year = {year}
 GROUP BY date_trunc('MONTH', weather_date), city_id, city_name, region
 """)
 
 # COMMAND ----------
 
 spark.sql(f"""
-CREATE OR REPLACE TABLE {catalog}.weather_gold.extreme_days_by_region
-COMMENT 'Dias com máxima de pelo menos 35 °C, agregados por região e mês.'
+CREATE OR REPLACE TABLE {catalog}.gold.extreme_days_by_region
+COMMENT 'Dias com máxima de pelo menos 35 °C, agregados por região e mês; regiões representam somente as cidades da amostra.'
 AS
 SELECT
   date_trunc('MONTH', weather_date) AS month_start,
@@ -45,9 +47,10 @@ SELECT
   ROUND(MAX(temp_max_c), 2) AS highest_max_temp_c,
   ROUND(AVG(precipitation_mm), 2) AS avg_precipitation_mm
 FROM {silver_table}
+WHERE year = {year}
 GROUP BY date_trunc('MONTH', weather_date), region
 """)
 
-spark.sql(f"COMMENT ON COLUMN {catalog}.weather_gold.monthly_city_summary.month_start IS 'Primeiro dia do mês de referência.'")
-spark.sql(f"COMMENT ON COLUMN {catalog}.weather_gold.extreme_days_by_region.hot_day_share_pct IS 'Percentual de observações cidade-dia com temperatura máxima igual ou superior a 35 °C.'")
-print("Tabelas Gold recriadas a partir de todos os anos presentes na Silver.")
+spark.sql(f"COMMENT ON COLUMN {catalog}.gold.monthly_city_summary.month_start IS 'Primeiro dia do mês de referência.'")
+spark.sql(f"COMMENT ON COLUMN {catalog}.gold.extreme_days_by_region.hot_day_share_pct IS 'Percentual de observações cidade-dia com temperatura máxima igual ou superior a 35 °C.'")
+print(f"Tabelas Gold recriadas para year={year}; comparar com a Silver no mesmo recorte anual.")

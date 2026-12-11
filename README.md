@@ -1,40 +1,46 @@
 # Clima urbano no Databricks
 
-Projeto final de engenharia de dados: coleta dados meteorológicos históricos de cinco cidades brasileiras, organiza-os em arquitetura medalhão e gera tabelas analíticas em Delta Lake.
+Projeto de engenharia de dados que consulta o histórico meteorológico de cinco cidades brasileiras, preserva as respostas originais e publica indicadores mensais em Delta Lake usando arquitetura medalhão.
 
 ## Pergunta de negócio
 
-Como variam, por cidade e região, a temperatura máxima, a precipitação e a frequência de dias quentes ao longo do ano? Para este projeto, um dia quente é uma observação cidade-dia cuja máxima diária é igual ou superior a 35 °C. Esse limite é uma regra analítica do projeto, não um alerta oficial de saúde.
+Como variam, por cidade e região, a temperatura máxima, a precipitação e a frequência de dias quentes ao longo do ano? Neste projeto, um dia quente é uma observação cidade-dia cuja máxima diária é igual ou superior a 35 °C. Esse limiar é uma regra analítica do projeto, não um alerta oficial de saúde.
 
 ## Fonte e escopo
 
-A fonte é a [API Historical Weather Archive da Open-Meteo](https://open-meteo.com/en/docs/historical-weather-api), usando o endpoint `https://archive-api.open-meteo.com/v1/archive`. O exemplo usa São Paulo, Rio de Janeiro, Brasília, Recife e Porto Alegre. Não exige chave para uso educacional não comercial. A documentação lista máximas e mínimas diárias, precipitação e código meteorológico entre os campos disponíveis. Os resultados são dados de reanálise e podem divergir de medições de uma estação específica.
+A fonte é a [API Historical Weather Archive da Open-Meteo](https://open-meteo.com/en/docs/historical-weather-api), endpoint `https://archive-api.open-meteo.com/v1/archive`, consultada para São Paulo, Rio de Janeiro, Brasília, Recife e Porto Alegre. O endpoint público não exige chave para este uso educacional não comercial. Os dados são de reanálise e podem divergir de medições de estações específicas; atribuição conforme CC BY 4.0.
 
-A API gratuita é para uso não comercial. Os termos publicados limitam o uso a menos de 10.000 chamadas por dia, 5.000 por hora e 600 por minuto. O projeto faz cinco chamadas por execução. Para uso comercial, consulte o plano apropriado da Open-Meteo. A atribuição dos dados segue a licença CC BY 4.0.
+O padrão da entrega é o ano de 2025: cinco cidades × 365 dias = 1.825 chaves cidade-dia esperadas. A primeira carga de referência deve gerar cinco JSONs/arquivos na Landing e cinco linhas de resposta na Bronze, cada uma contendo 365 observações. O notebook Bronze compara, por cidade, as datas esperadas/recebidas, comprimentos de `time`, `temperature_2m_max`, `temperature_2m_min`, `precipitation_sum` e `weather_code`, e informa arquivos e cidade-dias gravados. O recorte é validado como ISO estrito e deve ficar dentro do ano escolhido.
 
-## Camadas e tabelas
+## Catálogo, camadas e tabelas
 
-- `weather_bronze.landing`: respostas JSON originais, organizadas por fonte, ano e cidade.
-- `weather_bronze.weather_raw`: ingestão dos arquivos do volume com Auto Loader; inclui campos de auditoria `_ingested_at` e `_source_file`.
-- `weather_silver.weather_daily`: uma linha por cidade e data, colunas tipadas, chave natural `record_key` e atualização idempotente com `MERGE`.
-- `weather_silver.weather_quarantine`: registros que falham nas regras de qualidade.
-- `weather_gold.monthly_city_summary`: indicadores mensais por cidade.
-- `weather_gold.extreme_days_by_region`: contagem e proporção de dias quentes por região e mês.
+O padrão do Bundle é um catálogo próprio chamado `clima_urbano`. Ele deve ser provisionado no Unity Catalog antes do Job, por uma identidade que tenha privilégio `CREATE CATALOG`. O script [provision_catalog.sql](provision_catalog.sql) cria o catálogo, os schemas e o volume. Se a conta tiver outro nome ou restrições de permissão, ajuste o SQL e use `--var catalog=<nome>`.
 
-A Silver aplica três regras: cidade e data precisam existir; temperaturas devem estar entre -90 °C e 70 °C e mínima não pode exceder máxima; precipitação não pode ser negativa. Dados reprovados são registrados em quarentena e interrompem a execução, evitando publicar uma camada Silver incompleta.
+- `<catalog>.bronze.landing`: volume com respostas JSON organizadas por fonte, ano e cidade.
+- `<catalog>.bronze.weather_raw_<ano>`: uma tabela Delta ingerida por Auto Loader para cada fatia anual; checkpoint e schema location também são separados por ano. `_source_file` identifica o arquivo.
+- `<catalog>.silver.weather_daily`: uma linha por cidade e data, chave natural `record_key` e versão persistida `fetched_at` (UTC, capturada na resposta da API).
+- `<catalog>.silver.weather_quarantine`: linhas reprovadas, motivo(s) em `quality_reason` e instante `quality_failure_at`.
+- `<catalog>.silver.silver_quality_audit`: uma linha por execução com contagens de expansão, escopo, repetições, avaliação por regra, quarentena e linhas válidas.
+- `<catalog>.gold.monthly_city_summary`: resumo mensal por cidade.
+- `<catalog>.gold.extreme_days_by_region`: contagem de cidade-dias quentes e proporção por região e mês. As regiões representam somente as cidades desta amostra, não todas as cidades/regiões brasileiras.
 
-## Pré-requisitos
+A Silver contabiliza linhas expandidas, fora do escopo, no escopo, repetidas antes da deduplicação, avaliadas, válidas e em quarentena; também mostra violações por regra e persiste cada execução em `silver_quality_audit`. As regras obrigam cidade/data, temperaturas não nulas e entre -90 °C e 70 °C, temperatura mínima menor ou igual à máxima e precipitação não negativa. Os limites térmicos são limites de plausibilidade amplos para identificar problemas de unidade/dado, não limites climatológicos locais; o perfil das observações reais deve ser apresentado antes de estreitá-los. Precipitação nula é permitida, preservada como `NULL` e não convertida para zero; agregações SQL ignoram valores nulos. A quarentena guarda o motivo por regra e bloqueia a publicação da Silver enquanto houver linha inválida.
 
-1. Workspace Databricks com Unity Catalog, permissão para criar catálogo/esquemas/volumes e suporte a Auto Loader e Delta Lake.
-2. Python 3.10 ou superior para ferramentas locais.
-3. Databricks CLI instalado e autenticado no workspace.
-4. Catálogo existente para o alvo do Bundle. O exemplo usa `main`; altere `catalog` se necessário.
+## Versão, MERGE e replay
 
-O ambiente Databricks Free Edition pode não oferecer todos os recursos de compute, jobs ou catálogo necessários. Confirme as permissões do workspace antes de executar o bundle. A execução não foi feita na conta Databricks da aluna.
+`fetched_at` registra o instante UTC da coleta no JSON Bronze e é persistido na Silver como versão do dado recebido. A Silver deduplica por `record_key`, priorizando a captura mais recente, e executa `MERGE` com a condição `s.fetched_at > t.fetched_at`. Uma captura mais recente pode atualizar uma chave; a mesma captura não pode sobrescrever sua versão nem inserir duplicatas.
 
-## Instalação e execução
+Para comprovar o replay sem alterações, execute a Silver novamente com a mesma tabela Bronze/ano e os mesmos arquivos. A saída `SILVER_MERGE` e `DESCRIBE HISTORY <catalog>.silver.weather_daily` devem apresentar `numTargetRowsInserted=0`, `numTargetRowsUpdated=0` e `numTargetRowsDeleted=0` no MERGE do replay. Guarde os valores reais do `operationMetrics` do workspace na evidência da entrega; eles não são presumidos neste repositório.
 
-Configure o perfil do CLI para seu workspace e valide o projeto:
+## Gold e reconciliação
+
+As duas Gold são reconstruídas para o mesmo ano passado ao Job. `monthly_city_summary` resume dias observados, temperaturas e precipitação por cidade/mês; `extreme_days_by_region` resume observações cidade-dia e dias acima do limiar por região/mês. O arquivo [validation.sql](validation.sql) verifica a unicidade da Silver e reconcilia dias, precipitação e dias quentes por cidade/mês; também compara totais de cidade-dia e dias quentes por região/mês. Totais de precipitação são arredondados a duas casas nas duas pontas antes da comparação. SQL usa `clima_urbano` e 2025 como padrão: substitua ambos se o Bundle foi executado com outros parâmetros.
+
+## Pré-requisitos e implantação
+
+1. Workspace Databricks com Unity Catalog, capacidade/permissão de criar o catálogo, schemas e volume e suporte a Auto Loader e Delta Lake.
+2. Databricks CLI instalado e autenticado localmente; Python 3.10+ e dependências de teste em `requirements-dev.txt`.
+3. Crie o catálogo com `provision_catalog.sql` (uma vez). Não coloque tokens ou credenciais no repositório.
 
 ```bash
 databricks auth login --host https://<seu-workspace>
@@ -43,33 +49,27 @@ databricks bundle deploy --target dev
 databricks bundle run --target dev clima_urbano_pipeline
 ```
 
-Para escolher outro catálogo ou ano:
+Os parâmetros do Bundle incluem catálogo, fatia/ano e datas opcionais. O Job passa `catalog`, `year`, `start_date` e `end_date` para Bronze; Silver e Gold recebem a mesma fatia anual. Para o recorte completo de 2025:
 
 ```bash
-databricks bundle deploy --target dev --var="catalog=main" --var="year=2025"
+databricks bundle deploy --target dev --var="catalog=clima_urbano" --var="year=2025" --var="start_date=" --var="end_date="
 databricks bundle run --target dev clima_urbano_pipeline
 ```
 
-Para consultar um intervalo parcial, altere os parâmetros `start_date` e `end_date` no job. Ao passá-los vazios, a Bronze consulta o ano completo. O notebook cria `weather_bronze`, `weather_silver` e `weather_gold`, além do volume `weather_bronze.landing`.
+A validação estática local pode ser executada com `python -m pip install -r requirements-dev.txt && pytest -q`. `databricks bundle validate`, implantação, execução integrada do Job e captura do grafo de tarefas dependem do workspace da autora e não são simulados por estes testes.
 
-O job tem três etapas em sequência: Bronze chama a API e ingere JSON; Silver normaliza e valida os dados; Gold recria as tabelas de indicadores a partir de todos os anos presentes na Silver (o parâmetro `year` não filtra a Gold). Ajuste o escopo e os parâmetros no Databricks antes de ativar qualquer execução recorrente.
+## Evidências de execução a registrar no workspace
 
-## Verificação dos resultados
+A conta Databricks da autora não foi acessada a partir deste repositório. Após executar o Bundle, documente no README (ou em `evidence/` sem expor segredos):
 
-```sql
-SELECT * FROM main.weather_silver.weather_daily ORDER BY weather_date, city_id;
-SELECT * FROM main.weather_gold.monthly_city_summary ORDER BY month_start, city_id;
-SELECT * FROM main.weather_gold.extreme_days_by_region ORDER BY month_start, region;
-SELECT COUNT(*) FROM main.weather_silver.weather_quarantine;
-```
+- ID do Job e IDs dos runs completo e replay;
+- captura do grafo `bronze_ingest → silver_transform → gold_aggregations` com as três tarefas verdes;
+- totais por cidade da extração (datas esperadas, datas recebidas, vetores, arquivos e cidade-dias gravados);
+- contagens de Bronze, Silver (expandidas, fora de escopo, repetidas, quarentena e válidas) e regras de qualidade;
+- métricas do MERGE do replay provando zero inserções/atualizações/exclusões;
+- resultados das reconciliações Silver–Gold e confirmação de vínculo do Git Folder ao repositório.
 
-Compare o número de dias e as cidades retornadas pela API com `weather_daily`. O endpoint pode não disponibilizar imediatamente os dias mais recentes; este exemplo usa 2025 como período histórico completo.
-
-## Segurança e versionamento
-
-Não coloque token, segredo ou credencial no código ou no Git. Esta API não precisa de chave para o uso de estudo descrito. Mantenha `.databrickscfg`, tokens locais e outros arquivos de autenticação fora do repositório. Em trabalho real com API autenticada, use Databricks secrets e leia a chave em runtime.
-
-Versione os arquivos no GitHub e mantenha o README com os comandos de execução. Antes de submeter o projeto, valide o Bundle, execute o Job no seu workspace e confira se o repositório está público e se a branch `main` contém o projeto completo, conforme as instruções do curso.
+Não registre um resultado como comprovado até obtê-lo na conta real. Mantenha credenciais do Databricks somente no ambiente local/perfil do CLI. A API Open-Meteo usada aqui não requer chave.
 
 ## Referências
 
@@ -77,5 +77,4 @@ Versione os arquivos no GitHub e mantenha o README com os comandos de execução
 - [Open-Meteo Terms & Privacy](https://open-meteo.com/en/terms)
 - [Databricks Auto Loader](https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader/)
 - [Databricks MERGE](https://docs.databricks.com/aws/en/delta/merge)
-- [Databricks Asset Bundles: job tutorial](https://docs.databricks.com/aws/en/dev-tools/bundles/jobs-tutorial)
-- [Databricks Bundle configuration examples](https://docs.databricks.com/aws/en/dev-tools/bundles/examples)
+- [Databricks Asset Bundles](https://docs.databricks.com/aws/en/dev-tools/bundles/)
