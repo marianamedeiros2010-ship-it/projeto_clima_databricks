@@ -70,20 +70,47 @@ expanded = (
     .withColumn("month", F.month("weather_date").cast("int"))
 )
 expanded_count = expanded.count()
-in_scope = expanded.where(F.col("weather_date").between(F.to_date(F.lit(f"{year}-01-01")), F.to_date(F.lit(f"{year}-12-31"))))
-out_of_scope_count = expanded_count - in_scope.count()
+is_date_null = F.col("weather_date").isNull()
+missing_date_rows = expanded.where(is_date_null)
+missing_date_count = missing_date_rows.count()
+# Primeiro separam-se datas ausentes. Só datas válidas podem ser julgadas como
+# dentro/fora do ano; assim, NULL nunca desaparece num filtro anual SQL.
+dated_rows = expanded.where(F.col("weather_date").isNotNull())
+year_start = F.to_date(F.lit(f"{year}-01-01"))
+year_end = F.to_date(F.lit(f"{year}-12-31"))
+in_scope = dated_rows.where(F.col("weather_date").between(year_start, year_end))
+out_of_scope = dated_rows.where(~F.col("weather_date").between(year_start, year_end))
+in_scope_count = in_scope.count()
+out_of_scope_count = out_of_scope.count()
 
-# Repetições são medidas no escopo antes da deduplicação; a coleta mais recente vence.
+# Repetições são medidas entre datas válidas do ano antes da deduplicação.
+# Datas nulas são mantidas à parte para avaliação e quarentena, nunca para o MERGE.
 window = Window.partitionBy("record_key").orderBy(F.col("fetched_at").desc_nulls_last(), F.col("source_file").desc())
 ranked = in_scope.withColumn("_row_num", F.row_number().over(window))
-in_scope_count = in_scope.count()
-latest = ranked.where(F.col("_row_num") == 1).drop("_row_num")
-duplicate_count = in_scope_count - latest.count()
+latest_in_scope = ranked.where(F.col("_row_num") == 1).drop("_row_num")
+duplicate_count = in_scope_count - latest_in_scope.count()
+quality_candidates = latest_in_scope.unionByName(missing_date_rows)
+
+# Prova executável das três classes solicitadas usando as mesmas expressões Spark.
+probe_rows = [(None,), (f"{year - 1}-12-31",), (f"{year}-01-01",)]
+scope_probe = spark.createDataFrame(probe_rows, ["date_text"]).select(F.to_date("date_text").alias("weather_date"))
+scope_probe = scope_probe.withColumn(
+    "scope_class",
+    F.when(F.col("weather_date").isNull(), F.lit("null_date"))
+     .when(F.col("weather_date").between(year_start, year_end), F.lit("in_scope"))
+     .otherwise(F.lit("out_of_scope")),
+)
+probe_result = {row["scope_class"]: row["count"] for row in scope_probe.groupBy("scope_class").count().collect()}
+expected_probe = {"null_date": 1, "out_of_scope": 1, "in_scope": 1}
+if probe_result != expected_probe:
+    raise AssertionError(f"Classificação de escopo incorreta: {probe_result}; esperado={expected_probe}")
+print(f"SILVER_SCOPE_CASES year={year} null_date_violation_candidate=1 valid_other_year=out_of_scope selected_year=merge_candidate")
 
 # COMMAND ----------
 # Perfil de qualidade por regra. Precipitação nula é permitida e mantida como NULL;
 # somas/ médias da Gold ignoram NULL segundo semântica SQL, sem convertê-lo em zero.
-key_violation = F.col("city_id").isNull() | F.col("weather_date").isNull()
+key_violation = F.col("city_id").isNull()
+date_violation = F.col("weather_date").isNull()
 temp_missing_violation = F.col("temp_min_c").isNull() | F.col("temp_max_c").isNull()
 temp_bounds_violation = (
     (F.col("temp_min_c").isNotNull() & ~F.col("temp_min_c").between(-90.0, 70.0))
@@ -94,9 +121,10 @@ temp_order_violation = (
     & (F.col("temp_min_c") > F.col("temp_max_c"))
 )
 rain_violation = F.col("precipitation_mm").isNotNull() & (F.col("precipitation_mm") < 0)
-profile = latest.select(
+profile = quality_candidates.select(
     F.count(F.lit(1)).alias("evaluated_rows"),
     F.sum(key_violation.cast("long")).alias("key_violations"),
+    F.sum(date_violation.cast("long")).alias("date_violations"),
     F.sum(temp_missing_violation.cast("long")).alias("temperature_missing_violations"),
     F.sum(temp_bounds_violation.cast("long")).alias("temperature_bounds_violations"),
     F.sum(temp_order_violation.cast("long")).alias("temperature_order_violations"),
@@ -106,35 +134,36 @@ profile = latest.select(
 profile = {key: int(value or 0) for key, value in profile.items()}
 
 reasons = F.concat_ws("; ",
-    F.when(key_violation, F.lit("chave_ou_data_ausente")),
+    F.when(key_violation, F.lit("chave_ausente")),
+    F.when(date_violation, F.lit("data_ausente")),
     F.when(temp_missing_violation, F.lit("temperatura_ausente")),
     F.when(temp_bounds_violation, F.lit("temperatura_fora_de_-90_a_70_C")),
     F.when(temp_order_violation, F.lit("temperatura_minima_maior_que_maxima")),
     F.when(rain_violation, F.lit("precipitacao_negativa")),
 )
-quality_condition = ~(key_violation | temp_missing_violation | temp_bounds_violation | temp_order_violation | rain_violation)
-classified = latest.withColumn("quality_reason", reasons)
+quality_condition = ~(key_violation | date_violation | temp_missing_violation | temp_bounds_violation | temp_order_violation | rain_violation)
+classified = quality_candidates.withColumn("quality_reason", reasons)
 invalid = classified.where(~quality_condition)
 valid = classified.where(quality_condition).drop("quality_reason")
 invalid_count = invalid.count()
 profile["quarantined_rows"] = invalid_count
 profile["valid_rows"] = valid.count()
-print(f"SILVER_QUALITY year={year} expanded_rows={expanded_count} out_of_scope_rows={out_of_scope_count} in_scope_rows={in_scope_count} duplicate_rows={duplicate_count} profile={profile}")
+print(f"SILVER_QUALITY year={year} expanded_rows={expanded_count} missing_date_rows={missing_date_count} out_of_scope_rows={out_of_scope_count} in_scope_rows={in_scope_count} duplicate_rows={duplicate_count} profile={profile}")
 
 # Persistir um registro por execução para manter histórico do escopo e de cada regra,
 # inclusive quando a publicação for bloqueada por dados em quarentena.
-audit_schema = "run_at timestamp, year int, expanded_rows long, out_of_scope_rows long, in_scope_rows long, duplicate_rows long, evaluated_rows long, key_violations long, temperature_missing_violations long, temperature_bounds_violations long, temperature_order_violations long, precipitation_violations long, precipitation_null_rows long, quarantined_rows long, valid_rows long"
+audit_schema = "run_at timestamp, year int, expanded_rows long, missing_date_rows long, out_of_scope_rows long, in_scope_rows long, duplicate_rows long, evaluated_rows long, key_violations long, date_violations long, temperature_missing_violations long, temperature_bounds_violations long, temperature_order_violations long, precipitation_violations long, precipitation_null_rows long, quarantined_rows long, valid_rows long"
 audit_values = [(
     __import__("datetime").datetime.now(__import__("datetime").timezone.utc), year,
-    expanded_count, out_of_scope_count, in_scope_count, duplicate_count,
-    profile["evaluated_rows"], profile["key_violations"],
+    expanded_count, missing_date_count, out_of_scope_count, in_scope_count, duplicate_count,
+    profile["evaluated_rows"], profile["key_violations"], profile["date_violations"],
     profile["temperature_missing_violations"], profile["temperature_bounds_violations"],
     profile["temperature_order_violations"], profile["precipitation_violations"],
     profile["precipitation_null_rows"], profile["quarantined_rows"], profile["valid_rows"],
 )]
 audit_df = spark.createDataFrame(audit_values, schema=audit_schema)
 if spark.catalog.tableExists(audit_table):
-    audit_df.write.format("delta").mode("append").saveAsTable(audit_table)
+    audit_df.write.format("delta").mode("append").option("mergeSchema", "true").saveAsTable(audit_table)
 else:
     (audit_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(audit_table))
 print(f"SILVER_AUDIT persisted_table={audit_table} run_at={audit_values[0][0].isoformat()}")

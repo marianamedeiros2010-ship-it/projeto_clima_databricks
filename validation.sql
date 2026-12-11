@@ -1,5 +1,7 @@
 -- Substitua clima_urbano pelo valor de --var catalog usado no Bundle.
 -- Os resultados abaixo devem ser lidos para a mesma fatia/ano (padrão: 2025).
+-- Este arquivo contém consultas de validação; nenhum número estático é declarado
+-- como observado até a execução integrada no workspace Databricks.
 
 -- Volumes Bronze: no carregamento de referência espera-se 5 respostas/cidade-arquivo.
 SELECT COUNT(*) AS bronze_rows,
@@ -21,6 +23,9 @@ SELECT COUNT(*) AS quarantined_rows,
 FROM clima_urbano.silver.weather_quarantine;
 
 -- Contagens persistidas por execução, inclusive runs bloqueados pela qualidade.
+-- O registro apresenta missing_date_rows e date_violations separadamente. Verifique
+-- que datas nulas foram avaliadas e seguiram para quarantine, nunca desaparecendo
+-- como “fora do ano”; datas válidas de anos distintos contam em out_of_scope_rows.
 SELECT *
 FROM clima_urbano.silver.silver_quality_audit
 WHERE year = 2025
