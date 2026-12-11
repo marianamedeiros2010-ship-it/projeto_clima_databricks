@@ -1,0 +1,46 @@
+resources:
+  jobs:
+    clima_urbano_pipeline:
+      name: clima-urbano-${bundle.target}
+      max_concurrent_runs: 1
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: year
+          default: ${var.year}
+        - name: start_date
+          default: ${var.start_date}
+        - name: end_date
+          default: ${var.end_date}
+      tasks:
+        - task_key: bronze_ingest
+          notebook_task:
+            notebook_path: ../src/01_bronze.py
+            source: WORKSPACE
+            base_parameters:
+              catalog: "{{job.parameters.catalog}}"
+              year: "{{job.parameters.year}}"
+              start_date: "{{job.parameters.start_date}}"
+              end_date: "{{job.parameters.end_date}}"
+          # Sem clusters definidos: Databricks executa Notebook Task em serverless
+          # quando a edição e o workspace oferecem esse recurso.
+
+        - task_key: silver_transform
+          depends_on:
+            - task_key: bronze_ingest
+          notebook_task:
+            notebook_path: ../src/02_silver.py
+            source: WORKSPACE
+            base_parameters:
+              catalog: "{{job.parameters.catalog}}"
+              year: "{{job.parameters.year}}"
+
+        - task_key: gold_aggregations
+          depends_on:
+            - task_key: silver_transform
+          notebook_task:
+            notebook_path: ../src/03_gold.py
+            source: WORKSPACE
+            base_parameters:
+              catalog: "{{job.parameters.catalog}}"
+              year: "{{job.parameters.year}}"

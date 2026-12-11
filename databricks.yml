@@ -1,0 +1,32 @@
+bundle:
+  name: clima_urbano_databricks
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Catálogo Unity Catalog já existente no workspace
+    default: main
+  year:
+    description: Ano consultado na API
+    default: "2025"
+  start_date:
+    description: Data inicial ISO; vazio usa 1º de janeiro do ano
+    default: ""
+  end_date:
+    description: Data final ISO; vazio usa 31 de dezembro do ano
+    default: ""
+
+workspace:
+  # Autenticação e workspace ficam na configuração local do Databricks CLI.
+  # Não inserir tokens, senhas ou URLs privados neste arquivo.
+  file_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}/files
+
+targets:
+  dev:
+    mode: development
+    default: true
+  prod:
+    mode: production
+    # Defina root_path no workspace da equipe antes de publicar em produção.

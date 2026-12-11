@@ -1,0 +1,9 @@
+.databricks/
+.databrickscfg
+*.pem
+*.key
+.env
+.env.*
+__pycache__/
+.pytest_cache/
+.DS_Store
